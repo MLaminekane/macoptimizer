@@ -16,7 +16,19 @@ final class SmartCareVM: ObservableObject {
     @Published var summary: [String] = []
     @Published var failures: [String] = []
 
+    // Development: only what is safe without a human choice.
+    @Published var devArtifacts: [CleanItem] = []   // dependencies of projects idle for 3+ months
+    @Published var devStaleProjects = 0
+    @Published var devOrphans: [AIModel] = []
+    @Published var devModels: [AIModel] = []        // real models: reported, never removed here
+    @Published var devBuildCache: Int64 = 0
+    @Published var doDev = true
+
     var junkSize: Int64 { junk.selectedSize }
+    var devSize: Int64 {
+        devArtifacts.reduce(0) { $0 + $1.size } + devOrphans.reduce(0) { $0 + $1.size } + devBuildCache
+    }
+    var totalSize: Int64 { (doClean ? junkSize : 0) + (doDev ? devSize : 0) }
 
     func scan() {
         phase = .scanning
@@ -33,6 +45,21 @@ final class SmartCareVM: ObservableObject {
                 status = "Recherche de mises à jour Homebrew…"
                 outdated = await Task.detached { Brew.outdated() }.value
             }
+            status = "Analyse des projets, modèles d'IA et de Docker…"
+            let (models, projects, cache) = await Task.detached(priority: .userInitiated) { () -> ([AIModel], [DevProject], Int64) in
+                let m = AIModelScanner.scan()
+                let p = DevProjectScanner.scan(root: FS.home, progress: ScanProgress())
+                let c = Docker.state == .running ? Docker.report().buildCacheReclaimable : 0
+                return (m, p, c)
+            }.value
+            let limit = Calendar.current.date(byAdding: .month, value: -3, to: Date()) ?? Date()
+            let stale = projects.filter { ($0.lastActivity ?? .distantPast) < limit }
+            devArtifacts = stale.flatMap { $0.artifacts.filter { $0.risk == .safe } }
+            devStaleProjects = stale.filter { $0.artifacts.contains { $0.risk == .safe } }.count
+            devOrphans = models.filter { $0.source == .orphan }
+            devModels = models.filter { $0.source != .orphan && $0.size > 0 }
+            devBuildCache = cache
+            doDev = devSize > 0
             doRAM = SystemMonitor.shared.memFraction > 0.8
             phase = .results
         }
@@ -52,6 +79,20 @@ final class SmartCareVM: ObservableObject {
                 fails += r.failed
                 lines.append("\(Fmt.bytes(r.freed)) de fichiers inutiles supprimés")
             }
+            if doDev && devSize > 0 {
+                status = "Nettoyage des projets inactifs, fichiers orphelins et cache Docker…"
+                let (items, orphans, cache) = (devArtifacts, devOrphans, devBuildCache)
+                let r = await Task.detached { () -> Remover.Result in
+                    var r = Remover.remove(items, mode: .delete)
+                    let o = AIModelScanner.remove(orphans)
+                    r.freed += o.freed; r.failed += o.failed
+                    if cache > 0, Docker.run(["builder", "prune", "-af"]).ok { r.freed += cache }
+                    return r
+                }.value
+                total += r.freed
+                fails += r.failed
+                lines.append("\(Fmt.bytes(r.freed)) libérés dans les outils de développement")
+            }
             let tasks = Maintenance.tasks.filter { (doRAM && $0.id == "ram") || (doDNS && $0.id == "dns") }
             if !tasks.isEmpty {
                 status = "Exécution des tâches de maintenance…"
@@ -68,7 +109,11 @@ final class SmartCareVM: ObservableObject {
         }
     }
 
-    func reset() { phase = .intro }
+    func reset() {
+        phase = .intro
+        devArtifacts = []; devOrphans = []; devModels = []
+        DispatchQueue.main.async { Memory.relief() }
+    }
 }
 
 struct SmartCareView: View {
@@ -88,6 +133,7 @@ struct SmartCareView: View {
                         Feature(icon: "shield.lefthalf.filled", title: "Contrôle de sécurité", detail: "Pare-feu, FileVault, agents suspects"),
                         Feature(icon: "bolt.fill", title: "Optimisation", detail: "Mémoire, DNS et maintenance"),
                         Feature(icon: "arrow.down.app.fill", title: "Mises à jour", detail: "Apps Homebrew obsolètes"),
+                        Feature(icon: "chevron.left.forwardslash.chevron.right", title: "Développement", detail: "Projets inactifs, modèles d'IA, Docker"),
                      ],
                      action: vm.scan)
         case .scanning:
@@ -133,10 +179,11 @@ struct SmartCareView: View {
                         Button("Gérer les apps") { navigate(.applications) }.buttonStyle(PillButtonStyle())
                     }
                 }
+                devCard.padding(.top, 16)
             }
-            BottomBar(summary: vm.doClean ? "\(Fmt.bytes(vm.junkSize)) à libérer" : "Entretien",
+            BottomBar(summary: vm.totalSize > 0 ? "\(Fmt.bytes(vm.totalSize)) à libérer" : "Entretien",
                       detail: "Les éléments cochés seront traités", actionTitle: "Exécuter",
-                      accent: section.accent, disabled: !vm.doClean && !vm.doRAM && !vm.doDNS, action: vm.run)
+                      accent: section.accent, disabled: !vm.doClean && !vm.doDev && !vm.doRAM && !vm.doDNS, action: vm.run)
         }
         .padding(22)
         .sheet(isPresented: $vm.showJunk) {
@@ -151,6 +198,26 @@ struct SmartCareView: View {
             .background(AppBackground(section: .cleanup))
             .foregroundStyle(.white)
             .preferredColorScheme(.dark)
+        }
+    }
+
+    private var devCard: some View {
+        var parts: [String] = []
+        if vm.devStaleProjects > 0 { parts.append("dépendances de \(vm.devStaleProjects) projet(s) inactif(s) depuis 3 mois") }
+        if !vm.devOrphans.isEmpty { parts.append("fichiers de modèles orphelins") }
+        if vm.devBuildCache > 0 { parts.append("cache de build Docker") }
+        let caption = parts.isEmpty ? "Rien à nettoyer sans risque" : parts.joined(separator: " · ").prefix(1).uppercased() + parts.joined(separator: " · ").dropFirst()
+        return card(.devtools, title: "Développement", value: Fmt.bytes(vm.devSize), caption: caption,
+                    toggle: vm.devSize > 0 ? $vm.doDev : nil) {
+            HStack(spacing: 10) {
+                if !vm.devModels.isEmpty {
+                    Image(systemName: "brain.head.profile").foregroundStyle(AppSection.devtools.accent)
+                    Text("\(vm.devModels.count) modèle(s) d'IA · \(Fmt.bytes(vm.devModels.reduce(0) { $0 + $1.size })) : à trier vous-même, jamais supprimés automatiquement")
+                        .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                }
+                Spacer()
+                Button("Ouvrir Développement") { navigate(.devtools) }.buttonStyle(PillButtonStyle())
+            }
         }
     }
 
