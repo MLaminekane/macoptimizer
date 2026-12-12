@@ -1,0 +1,26 @@
+# Build outputs
+.build/
+build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Signing material and secrets: never commit
+*.p12
+*.cer
+*.certSigningRequest
+*.mobileprovision
+*.keychain
+.env
+.env.*
+
+# Local logs and snapshots
+*.log
+snapshots/
