@@ -4,9 +4,6 @@
 
 A native macOS maintenance utility (SwiftUI) with no dependencies.
 
-> [!WARNING]
-> MacOptimizer deletes files, some of them permanently (caches, logs, AI models, project dependencies, Docker objects). **Make a Time Machine backup before your first run** and review what is selected before you confirm. The software is provided "as is", without warranty, and you use it at your own risk (see [LICENSE](LICENSE)).
-
 ## Build and run
 ```bash
 ./build.sh                       # builds, signs and installs into /Applications
