@@ -41,3 +41,6 @@ Requiert macOS 14+ et les Command Line Tools (Xcode n'est pas nécessaire).
 ```bash
 build/MacOptimizer.app/Contents/MacOS/MacOptimizer --selftest
 ```
+
+## Licence
+Distribué sous licence MIT. Voir [LICENSE](LICENSE).
